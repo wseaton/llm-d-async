@@ -18,6 +18,8 @@ The library and the processor meet in the transport, not in Go. The coupling is:
   cancellation, claim and payload keys) and the Lua scripts that act on it;
 - for the `sql` transport, the Postgres schema, versioned by the processor's
   migrations ([SQL Transport Schema Migrations](sql-migrations.md));
+- for the `sql` transport with `notify_results` on, the result notification
+  channel name and payload ([Result notifications](transports.md#result-notifications));
 - the `api` module the library is built against.
 
 The Go surface of the library follows the module promise in
@@ -54,6 +56,11 @@ direction, an older `producer-sql` against a newer schema, is kept working by
 the expand-first migration rules in
 [SQL Transport Schema Migrations](sql-migrations.md). Roll out the processor
 before the application.
+
+Result notifications need no schema change and are opt-in on both sides
+(`notify_results` on the processor, `ListenForResults` in `producer-sql`), so any
+pairing of an older and a newer side keeps working by polling, and results arrive
+early only when both are on.
 
 ### Library versions
 

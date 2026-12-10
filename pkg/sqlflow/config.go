@@ -34,6 +34,7 @@ type Config struct {
 	LeaseTTLSeconds       int64         `json:"lease_ttl_seconds,omitempty"`
 	MaxConnections        int           `json:"max_connections,omitempty"`
 	HandoffTimeoutSeconds int64         `json:"handoff_timeout_seconds,omitempty"`
+	NotifyResults         bool          `json:"notify_results,omitempty"`
 	Queues                []QueueConfig `json:"queues"`
 }
 

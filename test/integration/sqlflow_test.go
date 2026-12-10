@@ -78,6 +78,13 @@ func startSQLFlowClient(t *testing.T, dsn, igwURL string, leaseTTLSeconds int64,
 			IGWBaseURL: igwURL,
 		}},
 	}
+	return startSQLFlowConfig(t, cfg, producersql.Config{
+		URL: dsn, RequestQueueName: sqlRequestQueue, ResultQueueName: sqlResultQueue, PollInterval: 50 * time.Millisecond,
+	}, workers, client)
+}
+
+func startSQLFlowConfig(t *testing.T, cfg sqlflow.Config, producerCfg producersql.Config, workers int, client api.InferenceClient) *sqlHarness {
+	t.Helper()
 	cfg.ApplyDefaults()
 	require.NoError(t, cfg.Validate())
 	pools := []pipeline.WorkerPoolConfig{{ID: "default", Workers: workers}}
@@ -101,9 +108,7 @@ func startSQLFlowClient(t *testing.T, dsn, igwURL string, leaseTTLSeconds int64,
 	}
 	flow.Start(context.Background())
 
-	p, err := producersql.New(context.Background(), producersql.Config{
-		URL: dsn, RequestQueueName: sqlRequestQueue, ResultQueueName: sqlResultQueue, PollInterval: 50 * time.Millisecond,
-	})
+	p, err := producersql.New(context.Background(), producerCfg)
 	require.NoError(t, err)
 
 	var once sync.Once
@@ -543,5 +548,33 @@ func TestSQLFlow_OversizedResultFailsWithoutRetry(t *testing.T) {
 		assert.Contains(t, res.ErrorMessage, "exceeds 1024 bytes")
 		time.Sleep(500 * time.Millisecond)
 		assert.Equal(t, int32(1), calls.Load(), "oversized response was retried")
+	})
+}
+
+func TestSQLFlow_NotifiedResultsSkipThePollWait(t *testing.T) {
+	withSQLDSN(t, func(t *testing.T, dsn string) {
+		srv, _ := recordingServer(t)
+		cfg := sqlflow.Config{
+			URL:             dsn,
+			ResultQueueName: sqlResultQueue,
+			PollIntervalMs:  50,
+			LeaseTTLSeconds: 30,
+			NotifyResults:   true,
+			Queues:          []sqlflow.QueueConfig{{QueueName: sqlRequestQueue, IGWBaseURL: srv.URL}},
+		}
+		h := startSQLFlowConfig(t, cfg, producersql.Config{
+			URL: dsn, RequestQueueName: sqlRequestQueue, ResultQueueName: sqlResultQueue,
+			PollInterval: time.Minute, ListenForResults: true,
+		}, 1, asyncworker.NewHTTPInferenceClient(http.DefaultClient))
+
+		for i := range 3 {
+			id := fmt.Sprintf("notified-%d", i)
+			start := time.Now()
+			require.NoError(t, h.producer.SubmitRequest(context.Background(), newRequest(id, time.Now().Add(time.Minute))))
+			res := getResult(t, h.producer, 10*time.Second)
+			assert.Equal(t, id, res.ID, "the result arrives long before the producer's one-minute poll")
+			assert.Equal(t, http.StatusOK, res.StatusCode)
+			t.Logf("submit to result: %v", time.Since(start))
+		}
 	})
 }

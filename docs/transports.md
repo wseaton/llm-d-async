@@ -77,6 +77,7 @@ Producers read results one of two ways. `GetResult`/`GetResults` delete the resu
 | `max_connections` | sql | `32` | Most Postgres connections the processor opens; it keeps that many idle so bursts reuse them instead of starting a new backend per statement. Budget this times the processor count against the server's `max_connections`. |
 | `lease_ttl_seconds` | sql | `30` | How long a processor that stopped heartbeating keeps its partitions before peers take them over and redeliver its in-flight requests. |
 | `handoff_timeout_seconds` | sql | `900` | How long a processor handing partitions to a peer waits for its in-flight requests before the peer redelivers them. Set above the longest a worker can hold a request (gate wait plus `request-timeout`). |
+| `notify_results` | sql | `false` | Send a Postgres notification for each result route in every transaction that writes results, so `producer-sql` readers with `ListenForResults` wake without waiting for their next poll. See [Result notifications](#result-notifications) for the cost and the channel contract. |
 | `poll_interval_ms` | redis-sortedset, sql | `1000` | Poll interval in milliseconds. |
 | `batch_size` | redis-sortedset, sql, gcp-pubsub | `10` | Messages per poll (sortedset, sql) / inflight messages (Pub/Sub). |
 | `enable_tracing` | redis-* | `false` | Per-command Redis tracing spans via `redisotel`. High span volume — debugging only. |
@@ -322,6 +323,28 @@ This transport does not support per-queue dispatch gates (see [Queue and Topic E
 > **Experimental:** opt in with `--transport sql`. Its config may change between releases without a deprecation period. The schema is versioned: the processor applies pending migrations at startup, and a producer refuses to start against a database that is missing the schema or behind it. See [SQL Transport Schema Migrations](sql-migrations.md).
 
 A persisted implementation on Postgres, selected with `--transport sql`. It keeps the `redis-sortedset` semantics (earliest-deadline-first dispatch, fenced claims with lease-based redelivery, per-queue gates, exact backlog and deadline-proximity metrics) without a Redis dependency: several processors share one database. Producers submit with the `producer-sql` module against the same database. The `redis` and `redis-leased-rate` gate types still need Redis; use `sql-quota` in place of `redis-quota`. Every other gate type works unchanged.
+
+#### Result notifications
+
+A `producer-sql` reader finds new results by polling its route every `PollInterval` (one second by default). With `notify_results: true` the processor also sends a Postgres notification for each route it writes results to, in the same transaction as the rows, and a `Producer` built with `ListenForResults: true` wakes on it and reads at once. Results then arrive in milliseconds instead of up to a poll interval later.
+
+Both sides are opt-in and independent, and neither needs a schema change. A listening producer against a processor that does not notify, or a polling producer against one that does, keeps working by polling. A listening producer still polls at `PollInterval`, which covers what sends no notification: a `ReceiveResults` lease that lapses, a processor without `notify_results`, and the time it takes the listener to reconnect after losing its session. Raise `PollInterval` once every processor writing to the database notifies.
+
+`ListenForResults` holds one connection per `Producer` outside the store's pool, and it must be a session connection. Through a transaction-mode pooler such as PgBouncer, `LISTEN` reports no error but notifications do not reach the listener, so reads fall back to polling. Point listening producers at Postgres directly or leave listening off.
+
+What notifications cost on the server:
+
+- The processor runs one more statement in each result transaction.
+- Postgres serializes the commits of all transactions that send notifications, server-wide. A processor writing many small result batches loses some throughput; a larger `result_batch_size` amortizes it.
+- A session that runs `LISTEN` and then stops reading holds back the server's notification queue. When the queue fills (8 GB by default, `max_notify_queue_pages` from Postgres 17), every transaction that notifies fails at commit, including the processor's result writes. Postgres logs a warning once the queue is half full, and `pg_notification_queue_usage()` reports how full it is. The `producer-sql` listener reads continuously.
+
+Consumers in other languages can listen on the same channel. The contract is stable:
+
+- **Channel:** `async_results_` followed by the first 32 lowercase hex digits of the SHA-256 of the route's UTF-8 bytes. Route `result-sql` maps to `async_results_6b958c756adc62e636a41524017f9535`. In SQL: `'async_results_' || left(encode(sha256(convert_to(route, 'UTF8')), 'hex'), 32)`. The hash keeps every route within Postgres's 63-byte identifier limit and free of characters that need quoting.
+- **Payload:** empty. Ignore it; a later release may add content.
+- **Delivery:** at most one notification per route per result transaction, sent when the transaction commits, so any query started after the notification arrives sees the rows. A notification is a hint to read, not a delivery: read with the same `async_claim_results` or `async_pop_results` call as when polling, and keep a fallback poll.
+
+Requests are not notified: the processor still polls for requests every `poll_interval_ms`.
 
 ### GCP Pub/Sub
 

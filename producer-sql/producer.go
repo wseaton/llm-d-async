@@ -32,6 +32,12 @@ type Config struct {
 	// ResultLeaseTTL is how long a ReceiveResults delivery stays leased before another
 	// receiver may claim it. Zero means five minutes.
 	ResultLeaseTTL time.Duration
+	// ListenForResults makes GetResults and ReceiveResults wake as soon as a processor running
+	// with notify_results writes to ResultQueueName, instead of waiting out PollInterval. It
+	// holds one session connection outside the store's pool; behind a transaction pooler no
+	// notification arrives. Reads keep polling at PollInterval either way, which also picks
+	// up lapsed leases and results from processors that do not notify.
+	ListenForResults bool
 }
 
 type Option func(*Producer) error
@@ -53,6 +59,7 @@ type Producer struct {
 	resultQueueName  string
 	pollInterval     time.Duration
 	resultLeaseTTL   time.Duration
+	listener         *sqlqueue.ResultListener
 }
 
 // ResultDelivery is a result leased to one receiver. The result stays in the database until
@@ -98,6 +105,9 @@ func New(ctx context.Context, config Config, opts ...Option) (*Producer, error) 
 		}
 		p.store = store
 		p.managedStore = true
+	}
+	if config.ListenForResults {
+		p.listener = p.store.ListenResults(ctx, p.resultQueueName)
 	}
 	return p, nil
 }
@@ -260,6 +270,7 @@ func (p *Producer) AckResult(ctx context.Context, delivery *ResultDelivery) erro
 
 func (p *Producer) pollResults(ctx context.Context, fetch func() ([]sqlqueue.Result, error)) ([]sqlqueue.Result, error) {
 	for {
+		wake := p.wake()
 		rows, err := fetch()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get results: %w", err)
@@ -273,8 +284,18 @@ func (p *Producer) pollResults(ctx context.Context, fetch func() ([]sqlqueue.Res
 			timer.Stop()
 			return nil, fmt.Errorf("failed to get results: %w", ctx.Err())
 		case <-timer.C:
+		case <-wake:
+			timer.Stop()
 		}
 	}
+}
+
+// wake returns nil, which never fires, when the producer is not listening.
+func (p *Producer) wake() <-chan struct{} {
+	if p.listener == nil {
+		return nil
+	}
+	return p.listener.Wake()
 }
 
 func toResult(row sqlqueue.Result) *api.ResultMessage {
@@ -291,6 +312,9 @@ func toResult(row sqlqueue.Result) *api.ResultMessage {
 }
 
 func (p *Producer) Close() error {
+	if p.listener != nil {
+		p.listener.Close()
+	}
 	if !p.managedStore {
 		return nil
 	}

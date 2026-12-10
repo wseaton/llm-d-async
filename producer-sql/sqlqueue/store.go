@@ -35,14 +35,17 @@ const enqueueChunk = 1000
 const DefaultMaxConns = 32
 
 type Store struct {
-	db     *sql.DB
-	tracer trace.Tracer
+	db            *sql.DB
+	connConfig    *pgx.ConnConfig
+	tracer        trace.Tracer
+	notifyResults bool
 }
 
 type openOptions struct {
 	tracerProvider trace.TracerProvider
 	maxConns       int
 	migrate        bool
+	notifyResults  bool
 }
 
 // OpenOption configures Open.
@@ -63,6 +66,12 @@ func WithTracerProvider(tp trace.TracerProvider) OpenOption {
 // the schema is current.
 func WithMigrate() OpenOption {
 	return func(o *openOptions) { o.migrate = true }
+}
+
+// WithNotifyResults makes Ack send one Postgres notification per result route it writes to,
+// in the same transaction as the rows, on the channel ListenResults listens on.
+func WithNotifyResults() OpenOption {
+	return func(o *openOptions) { o.notifyResults = true }
 }
 
 func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
@@ -87,7 +96,7 @@ func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 	}
 	db.SetMaxOpenConns(maxConns)
 	db.SetMaxIdleConns(maxConns)
-	s := &Store{db: db, tracer: noop.NewTracerProvider().Tracer("")}
+	s := &Store{db: db, connConfig: cfg, tracer: noop.NewTracerProvider().Tracer(""), notifyResults: o.notifyResults}
 	if o.tracerProvider != nil {
 		s.tracer = o.tracerProvider.Tracer("github.com/llm-d/llm-d-async/producer-sql/sqlqueue")
 	}
@@ -439,7 +448,8 @@ type Completion struct {
 }
 
 // Ack deletes each request and records its result in one transaction. Fenced, missing, and
-// duplicate completions report false.
+// duplicate completions report false. A Store opened WithNotifyResults also notifies, in the
+// same transaction, each route that received a result.
 func (s *Store) Ack(ctx context.Context, owner string, completions []Completion) ([]bool, error) {
 	ctx, span := s.span(ctx, "Ack")
 	defer span.End()
@@ -492,15 +502,30 @@ func (s *Store) Ack(ctx context.Context, owner string, completions []Completion)
 			return fmt.Errorf("ack statement: %w", err)
 		}
 		defer func() { _ = rows.Close() }()
+		notify := map[string]bool{}
 		for rows.Next() {
 			var k Key
 			if err := rows.Scan(&k.ID, &k.Token); err != nil {
 				return fmt.Errorf("scan acked key: %w", err)
 			}
 			acked[first[k]] = true
+			if s.notifyResults {
+				notify[resultChannel(unique[position[k]].Route)] = true
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return fmt.Errorf("acked rows: %w", err)
+		}
+		if len(notify) == 0 {
+			return nil
+		}
+		_ = rows.Close()
+		channels := make([]string, 0, len(notify))
+		for c := range notify {
+			channels = append(channels, c)
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_notify(c, '') FROM unnest($1::text[]) AS c`, channels); err != nil {
+			return fmt.Errorf("notify results: %w", err)
 		}
 		return nil
 	})

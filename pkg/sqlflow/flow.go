@@ -77,6 +77,9 @@ func New(ctx context.Context, cfg Config, workerPools []pipeline.WorkerPoolConfi
 	if cfg.EnableTracing {
 		opts = append(opts, sqlqueue.WithTracerProvider(otel.GetTracerProvider()))
 	}
+	if cfg.NotifyResults {
+		opts = append(opts, sqlqueue.WithNotifyResults())
+	}
 	store, err := sqlqueue.Open(ctx, cfg.URL, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("open sql transport store: %w", err)

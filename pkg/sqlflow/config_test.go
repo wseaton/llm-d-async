@@ -21,10 +21,17 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 	assert.Equal(t, sqlqueue.DefaultMaxConns, cfg.MaxConnections)
 	assert.EqualValues(t, 30, cfg.LeaseTTLSeconds)
 	assert.EqualValues(t, 900, cfg.HandoffTimeoutSeconds)
+	assert.False(t, cfg.NotifyResults, "result notifications are opt-in")
 	require.Len(t, cfg.Queues, 1)
 	assert.Equal(t, "q", cfg.Queues[0].ID)
 	assert.Equal(t, "default", cfg.Queues[0].WorkerPoolID)
 	assert.Equal(t, "/v1/completions", cfg.Queues[0].RequestPathURL)
+}
+
+func TestLoadConfigReadsNotifyResults(t *testing.T) {
+	cfg, err := LoadConfig([]byte(`{"url":"postgres://u@h/db","notify_results":true,"queues":[{"queue_name":"q","igw_base_url":"http://igw"}]}`))
+	require.NoError(t, err)
+	assert.True(t, cfg.NotifyResults)
 }
 
 func TestLoadConfigURLTakesPrecedenceOverEnv(t *testing.T) {
